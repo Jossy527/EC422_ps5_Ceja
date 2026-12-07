@@ -288,3 +288,120 @@ elec_accuracy(elec_fc2)
 # new best overall model is now the quadratic one. This tells me that building
 # better features can improve forecasts more than choosing a fancier model.
 
+# Part 4 - Forecasting Recessions at Short and Long Horizons
+
+# 4.1
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+# 4.2
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+# 4.3
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+# The logit_unemp performs best at the 3 month horizon because it has the lowest
+# Brier (0.0819) and the highest AUC (0.884). For the 12 month horizon, the 
+# logit_term performs best with a Brier of (0.0843) and an AUC of (0.815). 
+# Neither of them beats the benchmark's Brier at both horizons. The best 
+# predictor changes with the horizon because in the short run, unemployment
+# changes are the strongest predictor. Meanwhile in the long run, the term
+# spread is the strongest predictor.
+
+# 4.3b
+# The random forest does not always outperform the logit models. It performs
+# similarly to the best logit models at the 3 month horizon, and does worse at
+# at the 12 month horizon compared to both the term spread and combined logit
+# models. A flexible machine learning model may struggle here because recessions
+# tend to be rare events in the sample. With limited information, the random
+# forest may overfit noise in the training data.
+
+# 4.4a
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, 
+       Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+# The forecast does not give a warning before each recession begins, it mostly
+# rises sharply around the start of the recession or after. For a policymaker
+# who wants to use this forecast, the usefulness to prevent recessions is
+# limited. It is useful to identify recessions in the near term, but it does
+# not provide enough time to implement policies.
+
+# 4.4b
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+# The ROC curve looks to have a strong predictive performance. Although, the
+# calibration seems to be mixed because it overpredicts recession risk in the
+# lowest and highest probability bin; meanwhile, in underpredicts risk in the
+# 0.2-0.4 bin.
+
+# 4.4c
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+# A true positive rate of 0.491 means that the rule correctly signals about
+# 49.1% of recessions. A false positive rate of 0.0582 means that the
+# manufacturer would incorrectly cut back production in 5.82% of non-recession
+# periods. A missed recession is much more costly than a false alarm, the
+# manufacturer should lower the 25% threshold. It would increase the TPR and
+# provide more warnings before recessions. However, it would also increase the
+# FPR and lead to more production cuts. 
+
